@@ -99,6 +99,66 @@ The `process()` function receives:
 ### Testing Jobs
 - Don't test jobs via prompts. The user can test jobs via the test feature.
 
+### Handling Large Data in Workflow Steps
+
+**CRITICAL**: Cloudflare Workers limit step return values to 1 MiB. Attempting to return large payloads (like CSV files, large JSON objects, or extensive product data) directly from a step will cause runtime errors.
+
+**Solution**: Use R2 storage as an intermediary:
+1. Save large data to R2 using `saveContent()`
+2. Return only small metadata (file path, size, row count, etc.)
+3. Load the data back in the next step using `loadContent()`
+
+**Example Pattern** (from `local/jobs/product-csv-export/job.js`):
+
+```javascript
+import { saveContent, loadContent, deleteFile } from "../../../core/connectors/r2.js";
+
+// Step 1: Generate large data and store in R2
+const metadata = await step.do("generate-large-data", async () => {
+  // Generate large CSV content
+  const csvContent = generateCSV(products, options);
+
+  // Store in R2/Desktop (works in both Worker and CLI)
+  const storagePath = `csv-temp/${Date.now()}-${Math.random().toString(36).substring(7)}.csv`;
+  await saveContent(csvContent, {
+    path: storagePath,
+    contentType: 'text/csv'
+  }, env);
+
+  // Return only metadata (stays well under 1MiB)
+  return {
+    storagePath: storagePath,
+    rowCount: products.length,
+    csvSize: csvContent.length
+  };
+});
+
+// Step 2: Load data from storage and process
+const result = await step.do("process-data", async () => {
+  // Load CSV from storage (R2 in Worker, Desktop in CLI)
+  const csvData = await loadContent(metadata.storagePath, env);
+
+  // Process the data (send email, save file, etc.)
+  // ...
+
+  return { success: true };
+});
+
+// Step 3: Clean up temporary storage
+await step.do("cleanup", async () => {
+  await deleteFile(metadata.storagePath, env);
+  return { cleanup: "completed" };
+});
+```
+
+**When to Use This Pattern**:
+- CSV exports with hundreds/thousands of rows
+- Large JSON responses from external APIs
+- Bulk product/order data processing
+- Any data that could exceed 1 MiB when serialized
+
+**Reference**: See `local/jobs/product-csv-export/job.js` for a complete working example
+
 ## Shared Utilities
 
 The `local/shared/` directory contains reusable utilities for jobs:
